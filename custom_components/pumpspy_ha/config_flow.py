@@ -7,7 +7,13 @@ from typing import Any
 import voluptuous as vol
 
 from homeassistant.core import callback
-from .pypumpspy import Pumpspy
+from .pypumpspy import (
+    InvalidAccessToken,
+    Pumpspy,
+    PumpspyAuthError,
+    PumpspyConnectionError,
+    PumpspyError,
+)
 
 from homeassistant import config_entries
 from homeassistant.data_entry_flow import FlowResult
@@ -50,12 +56,22 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             self.pumpspy = Pumpspy(
                 username=user_input[CONF_USERNAME], password=user_input[CONF_PASSWORD]
             )
-            await self.pumpspy.setup()
-            self.data[CONF_USERNAME] = user_input[CONF_USERNAME]
-            self.data[CONF_PASSWORD] = user_input[CONF_PASSWORD]
-            self.locations = await self.pumpspy.get_locations()
-            if self.locations:
-                return await self.async_step_location()
+            try:
+                await self.pumpspy.setup()
+                self.locations = await self.pumpspy.get_locations()
+            except PumpspyConnectionError:
+                errors["base"] = "cannot_connect"
+            except (PumpspyAuthError, InvalidAccessToken):
+                errors["base"] = "invalid_auth"
+            except PumpspyError:
+                _LOGGER.exception("Unexpected Pumpspy API error during login")
+                errors["base"] = "unknown"
+            else:
+                self.data[CONF_USERNAME] = user_input[CONF_USERNAME]
+                self.data[CONF_PASSWORD] = user_input[CONF_PASSWORD]
+                if self.locations:
+                    return await self.async_step_location()
+                errors["base"] = "unknown"
 
         data_schema = vol.Schema(
             {
@@ -114,7 +130,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         # skip this step if there is only 1 device
         if len(self.devices) == 1:
             self.data[CONF_DEVICEID] = self.devices[0]["deviceid"]
-            await self.async_set_unique_id(self.devices[0]["deviceid"])
+            await self.async_set_unique_id(str(self.devices[0]["deviceid"]))
             self._abort_if_unique_id_configured()
             self.device_name = self.devices[0]["device_types_name"]
             return await self.async_step_sensors()
@@ -124,7 +140,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             # )
 
         if user_input is not None:
-            await self.async_set_unique_id(user_input["device"])
+            await self.async_set_unique_id(str(user_input["device"]))
             self._abort_if_unique_id_configured()
             device_name = "Unknown"
 
@@ -187,13 +203,11 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         config_entry: config_entries.ConfigEntry,
     ) -> config_entries.OptionsFlow:
         """Create the options flow."""
-        return OptionsFlowHandler(config_entry)
+        return OptionsFlowHandler()
 
 
 class OptionsFlowHandler(config_entries.OptionsFlow):
-    def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
-        """Initialize options flow."""
-        self.config_entry = config_entry
+    """Options flow for the optional weekly/monthly sensors."""
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None

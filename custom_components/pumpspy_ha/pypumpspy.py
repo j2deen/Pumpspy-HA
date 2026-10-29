@@ -1,9 +1,12 @@
 """Python package to talk to Pumpspy API"""
 
+from __future__ import annotations
+
 import asyncio
 import logging
+from typing import Any
+
 import aiohttp
-from datetime import date
 
 AUTH_USERNAME = "IOS"
 AUTH_PASSWORD = "secret"
@@ -17,6 +20,22 @@ DEVICES_URL = "/devices/lid/"
 CURRENT_URL = "/bbs/deviceid/"
 DEVICEINFO_URL = "devices/deviceid"
 DAILY_URL = "/bbs_cycles/deviceid/<DEVICEID>/motor/ac/interval/day"
+
+# Retry policy. The vendor API is known to accept TCP connections and then
+# reset or drop them during outages, so every request is bounded: a few
+# attempts with backoff, then a typed exception the integration can map to
+# ConfigEntryNotReady / UpdateFailed. The old code looped forever, which
+# stalled Home Assistant startup and never surfaced the failure.
+MAX_ATTEMPTS = 3
+BACKOFF_SECONDS = (1, 3)
+# Weekly/monthly interval queries for outlet devices can take over a minute.
+REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=120, connect=15)
+
+# Everything aiohttp raises for a dropped / reset / refused / disconnected
+# connection derives from ClientError (ClientOSError, ServerDisconnectedError,
+# ClientConnectorError, ClientPayloadError, ...). asyncio.TimeoutError covers
+# the ClientTimeout above.
+RETRYABLE_ERRORS = (aiohttp.ClientError, asyncio.TimeoutError)
 
 LOG = logging.getLogger(__name__)
 
@@ -45,6 +64,22 @@ device_types = {
 }
 
 
+class PumpspyError(Exception):
+    """Base exception for Pumpspy API errors."""
+
+
+class PumpspyConnectionError(PumpspyError):
+    """The API could not be reached after all retry attempts."""
+
+
+class PumpspyAuthError(PumpspyError):
+    """The API rejected the username/password."""
+
+
+class InvalidAccessToken(PumpspyError):
+    """The bearer token has expired or been rejected."""
+
+
 class Pumpspy:
     """Python class to talk to Pumpspy API"""
 
@@ -59,174 +94,151 @@ class Pumpspy:
         self.uid = None
         self.lid = None
 
+    # ------------------------------------------------------------------ #
+    # Transport
+    # ------------------------------------------------------------------ #
+
+    async def _request(
+        self,
+        session: aiohttp.ClientSession,
+        method: str,
+        url: str,
+        what: str,
+        **kwargs: Any,
+    ) -> Any:
+        """Perform one API call with bounded retries.
+
+        Returns the decoded JSON body on HTTP 200.
+        Raises InvalidAccessToken on a 401 invalid_token response,
+        PumpspyConnectionError once MAX_ATTEMPTS transport failures occur,
+        and PumpspyError for any other non-200 response.
+        """
+        last_err: Exception | None = None
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                async with session.request(method, url, **kwargs) as resp:
+                    text = await resp.text()
+                    if resp.status == 200:
+                        return await resp.json(content_type=None)
+                    if resp.status == 401:
+                        try:
+                            body = await resp.json(content_type=None)
+                        except Exception:  # pylint: disable=broad-except
+                            body = {}
+                        if isinstance(body, dict) and body.get("error") == "invalid_token":
+                            raise InvalidAccessToken()
+                    LOG.error("Error %s: HTTP %s %s", what, resp.status, text)
+                    raise PumpspyError(f"Error {what}: HTTP {resp.status}")
+            except RETRYABLE_ERRORS as err:
+                last_err = err
+                LOG.debug(
+                    "Connection problem %s (attempt %d/%d): %s",
+                    what,
+                    attempt,
+                    MAX_ATTEMPTS,
+                    err,
+                )
+                if attempt < MAX_ATTEMPTS:
+                    await asyncio.sleep(BACKOFF_SECONDS[min(attempt - 1, len(BACKOFF_SECONDS) - 1)])
+        raise PumpspyConnectionError(
+            f"Unable to reach Pumpspy API while {what} after {MAX_ATTEMPTS} attempts: {last_err}"
+        ) from last_err
+
+    def _new_session(self, authed: bool = True) -> aiohttp.ClientSession:
+        headers = self.authed_headers() if authed else None
+        return aiohttp.ClientSession(headers=headers, timeout=REQUEST_TIMEOUT)
+
+    # ------------------------------------------------------------------ #
+    # Setup / auth
+    # ------------------------------------------------------------------ #
+
     async def setup(self) -> None:
         """Setup the class with access token and user id"""
         await self.get_token()
-        async with aiohttp.ClientSession(headers=self.authed_headers()) as session:
+        async with self._new_session() as session:
             await self.get_uid(session=session)
             if self.device_id is not None:
-
                 # need to get the device type info so we know which endpoint to query
                 device_info = await self.get_device_info_from_id(session=session)
                 self.iddevice_type = device_info[0]["iddevice_types"]
                 self.device_name = device_info[0]["device_types_name"]
 
-                # init_data = await self.fetch_current_data(session=session)
-                # LOG.debug("Got device nickname of %s", init_data[0]["user_nickname"])
-                # self.device_name = init_data[0]["user_nickname"]
-
     async def get_token(self) -> None:
         """Get bearer token"""
-
-        # GET TOKEN
-        headers = {
-            "Content-Type": "application/x-www-form-urlencoded",
-        }
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
         data = {
             "grant_type": "password",
             "username": self.username,
             "password": self.password,
         }
-
-        async with aiohttp.ClientSession() as session:
-            while True:
-                try:
-                    async with session.post(
-                        f"{BASE_URL}{TOKEN_URL}",
-                        auth=aiohttp.BasicAuth(AUTH_USERNAME, AUTH_PASSWORD),
-                        headers=headers,
-                        data=data,
-                    ) as resp:
-                        if resp.status == 200:
-                            response = await resp.json()
-                            access_token = response["access_token"]
-                            LOG.debug("Got an access token of %s", access_token)
-                            self.access_token = access_token
-                        else:
-                            LOG.error(
-                                "Error getting authorization: %s", await resp.text()
-                            )
-                            return None
-                        break
-                except (
-                    aiohttp.ServerDisconnectedError,
-                    aiohttp.ClientResponseError,
-                    aiohttp.ClientConnectorError,
-                ) as err:
-                    LOG.debug("Oops, the server connection was dropped: %s", err)
-                    await asyncio.sleep(1)  # don't hammer the server
-
-    async def get_uid(self, session: aiohttp.ClientSession) -> None:  # GET UID
-        """Get the uid of the user"""
-
-        # async with aiohttp.ClientSession() as session:
-        while True:
+        async with self._new_session(authed=False) as session:
             try:
-                async with session.get(
-                    f"{BASE_URL}{UID_URL}{self.username}", headers=self.authed_headers()
-                ) as resp:
-                    response = await resp.json()
-                    if resp.status == 200:
-                        uid = response[0]["uid"]
-                        LOG.debug("Got uid: %s", uid)
-                        self.uid = uid
-                        return
-                    elif resp.status == 401 and response["error"] == "invalid_token":
-                        raise InvalidAccessToken
-                    else:
-                        LOG.error("Error getting user id: %s", await resp.text())
-                        return None
+                response = await self._request(
+                    session,
+                    "POST",
+                    f"{BASE_URL}{TOKEN_URL}",
+                    "getting authorization",
+                    auth=aiohttp.BasicAuth(AUTH_USERNAME, AUTH_PASSWORD),
+                    headers=headers,
+                    data=data,
+                )
+            except PumpspyConnectionError:
+                raise
+            except PumpspyError as err:
+                # A non-200 from the token endpoint means the credentials were
+                # rejected (or the OAuth tier is unhealthy); either way we must
+                # not keep going with no token.
+                raise PumpspyAuthError("Pumpspy rejected the username/password") from err
+        self.access_token = response["access_token"]
+        LOG.debug("Got a new access token")
 
-            except (
-                aiohttp.ServerDisconnectedError,
-                aiohttp.ClientResponseError,
-                aiohttp.ClientConnectorError,
-            ) as err:
-                LOG.debug("Oops, the server connection was dropped: %s", err)
-                await asyncio.sleep(1)  # don't hammer the server
+    async def get_uid(self, session: aiohttp.ClientSession) -> None:
+        """Get the uid of the user"""
+        response = await self._request(
+            session,
+            "GET",
+            f"{BASE_URL}{UID_URL}{self.username}",
+            "getting user id",
+            headers=self.authed_headers(),
+        )
+        self.uid = response[0]["uid"]
+        LOG.debug("Got uid: %s", self.uid)
 
     async def get_locations(self):
         """Get the available locations"""
-        async with aiohttp.ClientSession() as session:
-            while True:
-                try:
-                    async with session.get(
-                        f"{BASE_URL}{LOCATIONS_URL}{self.uid}",
-                        headers=self.authed_headers(),
-                    ) as resp:
-                        response = await resp.json()
-                        if resp.status == 200:
-                            LOG.debug("Got locations: %s", await resp.text())
-                            return response
-                        elif (
-                            resp.status == 401 and response["error"] == "invalid_token"
-                        ):
-                            raise InvalidAccessToken
-                        else:
-                            LOG.error("Error getting locations: %s", await resp.text())
-                            return None
-
-                except (
-                    aiohttp.ServerDisconnectedError,
-                    aiohttp.ClientResponseError,
-                    aiohttp.ClientConnectorError,
-                ) as err:
-                    LOG.debug("Oops, the server connection was dropped: %s", err)
-                    await asyncio.sleep(1)  # don't hammer the server
+        async with self._new_session() as session:
+            response = await self._request(
+                session,
+                "GET",
+                f"{BASE_URL}{LOCATIONS_URL}{self.uid}",
+                "getting locations",
+            )
+        LOG.debug("Got locations: %s", response)
+        return response
 
     async def get_devices(self):
         """Get the available devices"""
-        async with aiohttp.ClientSession() as session:
-            while True:
-                try:
-                    async with session.get(
-                        f"{BASE_URL}{DEVICES_URL}{self.lid}",
-                        headers=self.authed_headers(),
-                    ) as resp:
-                        response = await resp.json()
-                        if resp.status == 200:
-                            LOG.debug("Got devices: %s", await resp.text())
-                            return response
-                        elif (
-                            resp.status == 401 and response["error"] == "invalid_token"
-                        ):
-                            raise InvalidAccessToken
-                        else:
-                            LOG.error("Error getting devices: %s", await resp.text())
-                            return None
-                except (
-                    aiohttp.ServerDisconnectedError,
-                    aiohttp.ClientResponseError,
-                    aiohttp.ClientConnectorError,
-                ) as err:
-                    LOG.debug("Oops, the server connection was dropped: %s", err)
-                    await asyncio.sleep(1)  # don't hammer the server
+        async with self._new_session() as session:
+            response = await self._request(
+                session,
+                "GET",
+                f"{BASE_URL}{DEVICES_URL}{self.lid}",
+                "getting devices",
+            )
+        LOG.debug("Got devices: %s", response)
+        return response
 
     async def get_device_info_from_id(self, session: aiohttp.ClientSession):
         """Get the device info"""
-        # async with aiohttp.ClientSession() as session:
-        while True:
-            try:
-                async with session.get(
-                    f"{BASE_URL}/{DEVICEINFO_URL}/{self.device_id}",
-                    headers=self.authed_headers(),
-                ) as resp:
-                    response = await resp.json()
-                    if resp.status == 200:
-                        LOG.debug("Got device info: %s", await resp.text())
-                        return response
-                    elif resp.status == 401 and response["error"] == "invalid_token":
-                        raise InvalidAccessToken
-                    else:
-                        LOG.error("Error getting device info: %s", await resp.text())
-                        return None
-            except (
-                aiohttp.ServerDisconnectedError,
-                aiohttp.ClientResponseError,
-                aiohttp.ClientConnectorError,
-            ) as err:
-                LOG.debug("Oops, the server connection was dropped: %s", err)
-                await asyncio.sleep(1)  # don't hammer the server
+        response = await self._request(
+            session,
+            "GET",
+            f"{BASE_URL}/{DEVICEINFO_URL}/{self.device_id}",
+            "getting device info",
+            headers=self.authed_headers(),
+        )
+        LOG.debug("Got device info: %s", response)
+        return response
 
     def set_location(self, lid):
         """Setter for location id"""
@@ -242,14 +254,22 @@ class Pumpspy:
             return False
         return device_types[self.iddevice_type]["has_backup"]
 
-    async def fetch_data(self, intervals):
-        """Get all the data from the API"""
-        async with aiohttp.ClientSession(headers=self.authed_headers()) as session:
-            data = {"current": None, "ac": {}, "dc": {}}
-            while True:
-                try:
-                    data["current"] = await self.fetch_current_data(session=session)
+    # ------------------------------------------------------------------ #
+    # Polling
+    # ------------------------------------------------------------------ #
 
+    async def fetch_data(self, intervals):
+        """Get all the data from the API.
+
+        If the bearer token has expired, refresh it once and retry the whole
+        fetch. Any other failure propagates as a PumpspyError subclass so the
+        coordinator can report UpdateFailed instead of handing entities None.
+        """
+        for attempt in (1, 2):
+            async with self._new_session() as session:
+                try:
+                    data = {"current": None, "ac": {}, "dc": {}}
+                    data["current"] = await self.fetch_current_data(session=session)
                     for interval in intervals:
                         data["ac"][interval] = await self.fetch_interval_data(
                             session=session, motor="ac", interval=interval
@@ -261,31 +281,17 @@ class Pumpspy:
                     LOG.debug(data)
                     return data
                 except InvalidAccessToken:
+                    if attempt == 2:
+                        raise
+                    LOG.info("Access token expired, refreshing and retrying")
                     await self.get_token()
-                    await asyncio.sleep(1)  # don't hammer the server
-                    break
-
-                except (
-                    aiohttp.ServerDisconnectedError,
-                    aiohttp.ClientResponseError,
-                    aiohttp.ClientConnectorError,
-                ) as err:
-                    LOG.debug("Oops, the server connection was dropped: %s", err)
-                    await asyncio.sleep(1)  # don't hammer the server
+        raise PumpspyError("fetch_data exhausted retries")  # unreachable
 
     async def fetch_current_data(self, session: aiohttp.ClientSession):
         """Get the current data"""
         updated_url = f"{BASE_URL}/{device_types[self.iddevice_type]['endpoint']}/deviceid/{self.device_id}"
         LOG.debug("Querying api: %s", updated_url)
-        async with session.get(updated_url) as resp:
-            response = await resp.json()
-            if resp.status == 200:
-                return response
-            elif resp.status == 401 and response["error"] == "invalid_token":
-                raise InvalidAccessToken
-            else:
-                LOG.error("Error fetching current data: %s", await resp.text())
-                return None
+        return await self._request(session, "GET", updated_url, "fetching current data")
 
     async def fetch_interval_data(
         self, session: aiohttp.ClientSession, motor: str, interval: str
@@ -300,15 +306,9 @@ class Pumpspy:
             updated_url = f"{updated_url}/motor/{motor}"
         updated_url = f"{updated_url}/interval/{interval}"
         LOG.debug("Querying api: %s", updated_url)
-        async with session.get(updated_url) as resp:
-            response = await resp.json()
-            if resp.status == 200:
-                return response
-            elif resp.status == 401 and response["error"] == "invalid_token":
-                raise InvalidAccessToken
-            else:
-                LOG.error("Error fetching current data: %s", await resp.text())
-                return None
+        return await self._request(
+            session, "GET", updated_url, f"fetching {motor} {interval} data"
+        )
 
     def authed_headers(self):
         "Return headers with bearer token"
@@ -316,9 +316,3 @@ class Pumpspy:
             "Authorization": f"Bearer {self.access_token}",
             "Content-Type": "application/json",
         }
-
-
-class InvalidAccessToken(Exception):
-    """Class excpetion for expired"""
-
-    LOG.debug("Expired access token found on %s", date.today())

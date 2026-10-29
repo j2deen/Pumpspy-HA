@@ -6,7 +6,13 @@ from homeassistant.helpers import entity_registry
 
 from homeassistant.helpers.device_registry import DeviceEntry
 
-from .pypumpspy import InvalidAccessToken, Pumpspy
+from .pypumpspy import (
+    InvalidAccessToken,
+    Pumpspy,
+    PumpspyAuthError,
+    PumpspyConnectionError,
+    PumpspyError,
+)
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
@@ -15,8 +21,10 @@ from homeassistant.const import (
     Platform,
 )
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
 from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
+    UpdateFailed,
 )
 
 
@@ -35,6 +43,11 @@ _LOGGER = logging.getLogger(__name__)
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Pumpspy-HA from a config entry."""
+    # Older versions stored the device id as an int unique_id; Home Assistant
+    # requires a string and warns on every startup otherwise.
+    if entry.unique_id is not None and not isinstance(entry.unique_id, str):
+        hass.config_entries.async_update_entry(entry, unique_id=str(entry.unique_id))
+
     api: Pumpspy = Pumpspy(
         username=entry.data[CONF_USERNAME],
         password=entry.data[CONF_PASSWORD],
@@ -44,17 +57,34 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if not entry.options:
         await async_update_options(hass, entry)
 
-    await api.setup()
+    try:
+        await api.setup()
+    except PumpspyConnectionError as err:
+        # Vendor API unreachable (it is known to accept connections and then
+        # reset them during outages). Let Home Assistant retry with backoff
+        # instead of marking the entry as permanently failed.
+        raise ConfigEntryNotReady(f"Pumpspy API unreachable: {err}") from err
+    except PumpspyAuthError as err:
+        raise ConfigEntryError(
+            "Pumpspy rejected the stored username/password; remove and re-add the integration"
+        ) from err
+    except InvalidAccessToken as err:
+        # Token rejected right after it was issued: the vendor auth tier is
+        # unhealthy rather than the credentials being wrong. Retry later.
+        raise ConfigEntryNotReady("Pumpspy rejected a freshly issued token") from err
+    except PumpspyError as err:
+        raise ConfigEntryNotReady(f"Pumpspy API error during setup: {err}") from err
+
     coordinator = PumpspyCoordinator(
         hass=hass,
         api=api,
         weekly=entry.options.get(CONF_WEEKLY),
         monthly=entry.options.get(CONF_MONTHLY),
     )
+    # Raises ConfigEntryNotReady itself if the first poll fails.
     await coordinator.async_config_entry_first_refresh()
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
-    # hass.config_entries.async_setup_platforms(entry, PLATFORMS)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     entry.async_on_unload(entry.add_update_listener(update_listener))
@@ -113,7 +143,7 @@ async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> 
             ent_reg.async_remove(entity_id)
 
     if unload_ok:
-        hass.data[DOMAIN].pop(config_entry.entry_id)
+        hass.data[DOMAIN].pop(config_entry.entry_id, None)
 
     return unload_ok
 
@@ -151,15 +181,16 @@ class PumpspyCoordinator(DataUpdateCoordinator):
             self.intervals.append("month")
 
     async def _async_update_data(self):
-        """Fetch data from API endpoint."""
-        # intervals = ["day"]
-        # if self.weekly:
-        #     intervals.append("week")
-        # if self.monthly:
-        #     intervals.append("month")
+        """Fetch data from API endpoint.
+
+        Raising UpdateFailed keeps the last good data on the entities and
+        marks them unavailable, rather than handing them None to crash on.
+        """
         try:
             return await self.api.fetch_data(intervals=self.intervals)
-        except InvalidAccessToken:
-            _LOGGER.info("Access token expired, will try again")
-        except ConnectionError as err:
-            _LOGGER.error(err)
+        except InvalidAccessToken as err:
+            raise UpdateFailed("Pumpspy rejected the access token") from err
+        except PumpspyConnectionError as err:
+            raise UpdateFailed(f"Pumpspy API unreachable: {err}") from err
+        except PumpspyError as err:
+            raise UpdateFailed(f"Pumpspy API error: {err}") from err
