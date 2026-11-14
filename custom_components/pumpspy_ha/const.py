@@ -25,6 +25,11 @@ CONF_DAILY = "daily"
 CONF_MONTHLY = "monthly"
 CONF_WEEKLY = "weekly"
 
+# Minutes to keep serving the last good data while the vendor API is down
+# before entities go unavailable. 0 disables the grace period.
+CONF_OUTAGE_GRACE_MINUTES = "outage_grace_minutes"
+DEFAULT_OUTAGE_GRACE_MINUTES = 90
+
 ALERT_CONNECTED = "connected"
 ALERT_HIGH_WATER = "high_water_alert"
 ALERT_AC_POWER_LOSS = "ac_power_loss"

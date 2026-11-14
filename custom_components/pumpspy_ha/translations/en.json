@@ -35,11 +35,12 @@
   "options": {
     "step": {
       "init": {
-        "title": "Optional sensors",
-        "description": "Optional sensors can cause delays in intializing and retrieving data, up to several minutes.  This can be changed via configure later.",
+        "title": "Options",
+        "description": "Optional sensors can cause delays in initializing and retrieving data, up to several minutes. The outage grace period keeps the last readings and the entities available while the Pumpspy cloud is briefly unreachable (it drops out for about 50 minutes most evenings); 0 disables it.",
         "data": {
           "weekly": "Weekly Sensor",
-          "monthly": "Monthly Sensor"
+          "monthly": "Monthly Sensor",
+          "outage_grace_minutes": "Outage grace period (minutes)"
         }
       }
     }

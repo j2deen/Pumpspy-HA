@@ -27,7 +27,9 @@ from homeassistant.const import (
 from .const import (
     CONF_DEVICEID,
     CONF_MONTHLY,
+    CONF_OUTAGE_GRACE_MINUTES,
     CONF_WEEKLY,
+    DEFAULT_OUTAGE_GRACE_MINUTES,
     DOMAIN,
 )
 
@@ -224,6 +226,12 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                 CONF_MONTHLY,
                 default=self.config_entry.options.get(CONF_MONTHLY, False),
             ): bool,
+            vol.Required(
+                CONF_OUTAGE_GRACE_MINUTES,
+                default=self.config_entry.options.get(
+                    CONF_OUTAGE_GRACE_MINUTES, DEFAULT_OUTAGE_GRACE_MINUTES
+                ),
+            ): vol.All(vol.Coerce(int), vol.Range(min=0, max=1440)),
         }
         return self.async_show_form(
             step_id="init",

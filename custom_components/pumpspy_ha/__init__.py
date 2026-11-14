@@ -2,6 +2,8 @@
 from __future__ import annotations
 from datetime import timedelta
 import logging
+
+from homeassistant.util import dt as dt_util
 from homeassistant.helpers import entity_registry
 
 from homeassistant.helpers.device_registry import DeviceEntry
@@ -31,9 +33,12 @@ from homeassistant.helpers.update_coordinator import (
 from .const import (
     CONF_DEVICEID,
     CONF_MONTHLY,
+    CONF_OUTAGE_GRACE_MINUTES,
     CONF_WEEKLY,
+    DEFAULT_OUTAGE_GRACE_MINUTES,
     DOMAIN,
 )
+from .grace import OutageGrace
 
 
 PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BINARY_SENSOR]
@@ -80,6 +85,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         api=api,
         weekly=entry.options.get(CONF_WEEKLY),
         monthly=entry.options.get(CONF_MONTHLY),
+        grace_minutes=entry.options.get(
+            CONF_OUTAGE_GRACE_MINUTES, DEFAULT_OUTAGE_GRACE_MINUTES
+        ),
     )
     # Raises ConfigEntryNotReady itself if the first poll fails.
     await coordinator.async_config_entry_first_refresh()
@@ -103,6 +111,7 @@ async def async_update_options(hass: HomeAssistant, config_entry: ConfigEntry):
     options = {
         CONF_WEEKLY: config_entry.data.get(CONF_WEEKLY, False),
         CONF_MONTHLY: config_entry.data.get(CONF_MONTHLY, False),
+        CONF_OUTAGE_GRACE_MINUTES: DEFAULT_OUTAGE_GRACE_MINUTES,
     }
     hass.config_entries.async_update_entry(config_entry, options=options)
 
@@ -159,7 +168,12 @@ class PumpspyCoordinator(DataUpdateCoordinator):
     """Pumpspy coordinator."""
 
     def __init__(
-        self, hass: HomeAssistant, api: Pumpspy, weekly: bool, monthly: bool
+        self,
+        hass: HomeAssistant,
+        api: Pumpspy,
+        weekly: bool,
+        monthly: bool,
+        grace_minutes: int = DEFAULT_OUTAGE_GRACE_MINUTES,
     ) -> None:
         """Initialize my coordinator."""
         super().__init__(
@@ -180,17 +194,56 @@ class PumpspyCoordinator(DataUpdateCoordinator):
         if monthly:
             self.intervals.append("month")
 
+        self.grace = OutageGrace(grace=timedelta(minutes=int(grace_minutes or 0)))
+
+    @property
+    def last_successful_update(self):
+        """When the vendor API last answered with data (UTC), or None."""
+        return self.grace.last_success
+
+    @property
+    def data_is_stale(self) -> bool:
+        """True while cached data is being served through an API outage."""
+        return self.grace.failing_since is not None
+
     async def _async_update_data(self):
         """Fetch data from API endpoint.
 
-        Raising UpdateFailed keeps the last good data on the entities and
-        marks them unavailable, rather than handing them None to crash on.
+        The vendor API drops connections for about 50 minutes every evening.
+        For a transient failure inside the configured grace period the last
+        good data is returned again, so entities stay available and keep their
+        values; once the outage outlasts the grace period UpdateFailed is
+        raised, which keeps the last data but marks the entities unavailable.
+        A rejected access token is never covered by the grace period.
         """
         try:
-            return await self.api.fetch_data(intervals=self.intervals)
+            data = await self.api.fetch_data(intervals=self.intervals)
         except InvalidAccessToken as err:
             raise UpdateFailed("Pumpspy rejected the access token") from err
-        except PumpspyConnectionError as err:
-            raise UpdateFailed(f"Pumpspy API unreachable: {err}") from err
         except PumpspyError as err:
-            raise UpdateFailed(f"Pumpspy API error: {err}") from err
+            now = dt_util.utcnow()
+            kind = (
+                "Pumpspy API unreachable"
+                if isinstance(err, PumpspyConnectionError)
+                else "Pumpspy API error"
+            )
+            if self.grace.record_failure(now, have_data=self.data is not None):
+                _LOGGER.debug(
+                    "%s: %s; keeping last data (outage %s so far, grace %s)",
+                    kind,
+                    err,
+                    self.grace.outage_duration(now),
+                    self.grace.grace,
+                )
+                return self.data
+            if self.grace.should_log_exhausted() and self.data is not None:
+                _LOGGER.warning(
+                    "%s for %s, longer than the %s grace period; entities are now unavailable",
+                    kind,
+                    self.grace.outage_duration(now),
+                    self.grace.grace,
+                )
+            raise UpdateFailed(f"{kind}: {err}") from err
+
+        self.grace.record_success(dt_util.utcnow())
+        return data

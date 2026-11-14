@@ -34,3 +34,6 @@ Pumspy-HA polls the Pumpspy server every 5 minutes.  The data should not be cons
 
 # Home Assistant
 ![Home Assistant](/images/main_lovelace.png)
+## Known vendor behaviour
+
+The Pumpspy API drops connections for ~50 minutes around 18:00 Eastern every evening and the outlet rejoins Wi-Fi in the same window. Since 0.1.6 the integration keeps the last readings and stays available through such outages for a configurable grace period (Configure → "Outage grace period", default 90 minutes, 0 disables); after that the entities go `unavailable` as before. The connected sensor carries `last_successful_update` and `data_stale` attributes. Background: `docs/proposal-tolerate-nightly-api-outage.md`.

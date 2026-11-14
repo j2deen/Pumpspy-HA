@@ -94,4 +94,9 @@ class AlertBinarySensor(PumpspyEntity, BinarySensorEntity):
 
     @property
     def extra_state_attributes(self) -> Mapping[str, Any] | None:
-        return {"message": self.coordinator.data["current"][0][self._alert]["message"]}
+        attrs = {"message": self.coordinator.data["current"][0][self._alert]["message"]}
+        if self._alert == ALERT_CONNECTED:
+            last = self.coordinator.last_successful_update
+            attrs["last_successful_update"] = last.isoformat() if last else None
+            attrs["data_stale"] = self.coordinator.data_is_stale
+        return attrs
